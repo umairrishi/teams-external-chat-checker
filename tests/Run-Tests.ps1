@@ -85,8 +85,8 @@ Check 'refuses a misspelled decision' ((Get-Failure { & $tool -Review $typo }) -
 
 # --- Change script and settings check, against fake Teams commands ---
 $global:SetCalls = @()
-function global:Get-CsTenantFederationConfiguration { $global:FakeConfig }
-function global:Set-CsTenantFederationConfiguration { param($AllowedDomainsAsAList) $global:SetCalls += , @($AllowedDomainsAsAList) }
+function global:Get-CsTenantFederationConfiguration { [CmdletBinding()] param() $global:FakeConfig }
+function global:Set-CsTenantFederationConfiguration { [CmdletBinding()] param($AllowedDomainsAsAList) $global:SetCalls += , @($AllowedDomainsAsAList) }
 function New-Config($Allowed, $Federated = $true, $Consumer = $true, $Inbound = $true) {
     [pscustomobject]@{ AllowFederatedUsers = $Federated; AllowedDomains = $Allowed; BlockedDomains = @(); AllowTeamsConsumer = $Consumer; AllowTeamsConsumerInbound = $Inbound; ExternalAccessWithTrialTenants = 'Blocked' }
 }
@@ -116,6 +116,64 @@ $global:FakeConfig = New-Config 'AllowAllKnownDomains' $false $false
 $text = & $tool -CheckSettings *>&1 | Out-String
 Check 'settings check reports closed' ($text -match 'CLOSED' -and $text -match 'accounts: OFF')
 Check 'settings check never changes anything' ($global:SetCalls.Count -eq 0)
+
+# --- Automatic scan, against a fake audit log ---
+$global:Log = @(); $global:Searches = 0; $global:AuditOn = $true; $global:Big = $false; $global:FailOnce = $false; $global:LastSession = ''; $global:Skip = 0
+function global:Get-AcceptedDomain { [CmdletBinding()] param() [pscustomobject]@{ DomainName = 'contoso.com' }, [pscustomobject]@{ DomainName = 'contoso.onmicrosoft.com' } }
+function global:Get-AdminAuditLogConfig { [CmdletBinding()] param() [pscustomobject]@{ UnifiedAuditLogIngestionEnabled = $global:AuditOn } }
+function global:Search-UnifiedAuditLog {
+    [CmdletBinding()] param($StartDate, $EndDate, $RecordType, $Operations, $SessionId, $SessionCommand, $ResultSize)
+    $global:Searches++
+    if ($global:FailOnce) { $global:FailOnce = $false; throw 'busy' }
+    $hits = @($global:Log | Where-Object { $_.When -ge $StartDate -and $_.When -lt $EndDate })
+    if ($global:LastSession -ne $SessionId) { $global:LastSession = $SessionId; $global:Skip = 0 }
+    $total = if ($global:Big -and ($EndDate - $StartDate).TotalDays -gt 8) { 50000 } else { $hits.Count }
+    $hits | Select-Object -Skip $global:Skip -First 4 | ForEach-Object { [pscustomobject]@{ ResultCount = $total; AuditData = $_.Json } }
+    $global:Skip += 4
+}
+function Add-Event($User, $Domains, $Op = 'MessageSent', $More = @{}, $Foreign = $true, $Id = [guid]::NewGuid().ToString(), $DaysAgo = 1) {
+    $e = @{ Id = $Id; Operation = $Op; UserId = $User; ParticipantInfo = @{ HasForeignTenantUsers = $Foreign; ParticipatingDomains = @($Domains) } } + $More
+    $global:Log += [pscustomobject]@{ When = (Get-Date).ToUniversalTime().AddDays(-$DaysAgo); Json = ($e | ConvertTo-Json -Depth 5) }
+}
+function Scan([hashtable]$More = @{}) {
+    $o = Join-Path $work ([guid]::NewGuid().ToString('N'))
+    $script:text = & $tool -OutputFolder $o @More *>&1 | Out-String
+    $m = @{}; $f = Join-Path $o 'review.csv'
+    if (Test-Path $f) { Import-Csv $f | ForEach-Object { $m[$_.Domain] = $_ } }
+    $m
+}
+$global:FakeConfig = New-Config 'AllowAllKnownDomains'
+1..3 | ForEach-Object { Add-Event "user$_@contoso.com" @('contoso.com', 'fabrikam.com') 'MessageSent' @{} $true ([guid]::NewGuid().ToString()) (5 * $_) }
+Add-Event 'USER1@contoso.com' @('contoso.com', 'fabrikam.com')
+Add-Event 'bob@fabrikam.com' @('contoso.com', 'fabrikam.com')
+Add-Event 'help@c0ntoso.com' @('contoso.com', 'c0ntoso.com') 'ChatCreated'
+Add-Event 'eve@stranger.com' @('contoso.com', 'stranger.com')
+Add-Event 'user1@contoso.com' @('contoso.com')  'MessageSent' @{} $false
+Add-Event 'user1@contoso.com' @('contoso.com', 'guestco.com') 'MessageSent' @{} $false
+Add-Event 'user1@contoso.com' @('contoso.com', 'channelco.com') 'MessageSent' @{ ChannelGuid = '19:x' }
+Add-Event 'user2@contoso.com' @('contoso.com', 'twice.com') 'MessageSent' @{} $true 'same-id'
+Add-Event 'user2@contoso.com' @('contoso.com', 'twice.com') 'MessageSent' @{} $true 'same-id'
+$s = Scan
+Check 'scan needs no options and reads the settings' ($text -match 'companies: OPEN' -and $text -match 'Your domains: contoso.com')
+Check 'scan finds outside companies' ((($s.Keys | Sort-Object) -join ',') -eq 'c0ntoso.com,fabrikam.com,stranger.com,twice.com')
+Check 'scan counts people and messages' ($s['fabrikam.com'].PeopleInMyOrg -eq '3' -and $s['fabrikam.com'].MessagesSent -eq '4' -and $s['fabrikam.com'].MessagesReceived -eq '1')
+Check 'scan rates them' ($s['fabrikam.com'].Rating -eq 'Likely partner' -and $s['c0ntoso.com'].Rating -eq 'Suspicious' -and $s['stranger.com'].Reason -match 'nobody replied')
+Check 'repeated audit records count once' ($s['twice.com'].MessagesSent -eq '1')
+$s = Scan @{ Days = 7 }
+Check 'days limits the search' ($s['fabrikam.com'].PeopleInMyOrg -eq '1' -and $s['fabrikam.com'].MessagesSent -eq '2')
+$global:Big = $true; $before = $global:Searches; $s = Scan
+Check 'busy tenants are split up without losing people' ($s['fabrikam.com'].PeopleInMyOrg -eq '3' -and $s['fabrikam.com'].MessagesSent -eq '4' -and ($global:Searches - $before) -gt 4)
+$global:Big = $false
+$global:FailOnce = $true; $s = Scan
+Check 'a failed search is tried again' ($s.Count -eq 4)
+$global:AuditOn = $false; $s = Scan
+Check 'says when audit logging is off' ($s.Count -eq 0 -and $text -match 'turned off in this tenant')
+$global:AuditOn = $true; $global:Log = @(); $s = Scan
+Check 'says when there is no chat at all' ($text -match 'No Teams chat events')
+Add-Event 'user1@contoso.com' @('contoso.com') 'MessageSent' @{} $false; $s = Scan
+Check 'says when nobody chats outside' ($text -match 'No outside companies found')
+Check 'scan never changes the tenant' ($global:SetCalls.Count -eq 0)
+Remove-Item function:global:Get-AcceptedDomain, function:global:Get-AdminAuditLogConfig, function:global:Search-UnifiedAuditLog
 
 Remove-Item function:global:Get-CsTenantFederationConfiguration, function:global:Set-CsTenantFederationConfiguration
 Remove-Item $work -Recurse -Force
