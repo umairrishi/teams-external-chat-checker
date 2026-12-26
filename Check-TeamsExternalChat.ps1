@@ -4,40 +4,53 @@
     "approved partners only" without cutting off the partners people use.
 
 .DESCRIPTION
-    Step 1: give it the External domain activity report from the Teams admin center.
-            It sorts every outside domain into Likely partner, Ask someone or Suspicious,
-            and writes review.csv.
-    Step 2: fill in the Decision column of review.csv (Allow or Block), then run it again
-            with -Review. It shows who would be cut off and writes a change script.
+    Run it with no options. It asks you to sign in, reads your external access settings,
+    finds the outside companies your people chat with, and sorts each one into
+    Likely partner, Ask someone or Suspicious. The list is saved as review.csv.
 
-    This script never changes your tenant. The change script it writes only previews,
+    Fill in the Decision column (Allow or Block), then run it again with -Review.
+    It shows who would be cut off and writes a change script.
+
+    This script only reads your tenant. The change script it writes only previews,
     unless an admin runs it with -Apply.
 
 .EXAMPLE
-    .\Check-TeamsExternalChat.ps1 -Report .\ExternalDomainActivity.csv -OwnDomain contoso.com
+    .\Check-TeamsExternalChat.ps1
+
+.EXAMPLE
+    .\Check-TeamsExternalChat.ps1 -Days 90
 
 .EXAMPLE
     .\Check-TeamsExternalChat.ps1 -Review .\external-chat-results\review.csv
 
 .EXAMPLE
-    Connect-MicrosoftTeams
-    .\Check-TeamsExternalChat.ps1 -CheckSettings
+    .\Check-TeamsExternalChat.ps1 -Report .\ExternalDomainActivity.csv -OwnDomain contoso.com
+
+    Works offline from a CSV exported from the Teams admin center.
 #>
-[CmdletBinding(DefaultParameterSetName = 'Report')]
+[CmdletBinding(DefaultParameterSetName = 'Scan')]
 param(
-    # CSV exported from Teams admin center > Analytics & reports > External domain activity.
+    # How many days of chat to look back over.
+    [Parameter(ParameterSetName = 'Scan')]
+    [ValidateRange(1, 180)]
+    [int]$Days = 30,
+
+    # Work offline from a CSV exported from the Teams admin center instead of signing in.
     [Parameter(Mandatory, Position = 0, ParameterSetName = 'Report')]
     [string]$Report,
 
-    # Your own domains. Used to skip them and to spot lookalikes.
+    # Your own domains. Found automatically when you sign in. Needed with -Report.
+    [Parameter(ParameterSetName = 'Scan')]
     [Parameter(ParameterSetName = 'Report')]
     [string[]]$OwnDomain = @(),
 
     # Optional text file of partners you already trust, one domain per line.
+    [Parameter(ParameterSetName = 'Scan')]
     [Parameter(ParameterSetName = 'Report')]
     [string]$KnownPartners,
 
     # A domain used by at least this many of your people counts as a likely partner.
+    [Parameter(ParameterSetName = 'Scan')]
     [Parameter(ParameterSetName = 'Report')]
     [ValidateRange(1, 100000)]
     [int]$MinPeople = 3,
@@ -52,16 +65,18 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Review')]
     [string]$Review,
 
-    # Reads (never changes) the external access settings. Run Connect-MicrosoftTeams first.
+    # Only reads the external access settings.
     [Parameter(Mandatory, ParameterSetName = 'Settings')]
     [switch]$CheckSettings,
 
     # Where results go. Defaults to external-chat-results, or the review file's folder.
+    [Parameter(ParameterSetName = 'Scan')]
     [Parameter(ParameterSetName = 'Report')]
     [Parameter(ParameterSetName = 'Review')]
     [string]$OutputFolder,
 
     # Replace result files that already exist.
+    [Parameter(ParameterSetName = 'Scan')]
     [Parameter(ParameterSetName = 'Report')]
     [Parameter(ParameterSetName = 'Review')]
     [switch]$Force
@@ -182,8 +197,8 @@ function Get-Rating($Row, [string[]]$Own, [string[]]$Known) {
     return 'Ask someone', "Only $who with them"
 }
 
-function Invoke-Report {
-    $path = Resolve-Input $Report
+function Get-TrustedDomain {
+    # Reads -OwnDomain and -KnownPartners.
     $own = @($OwnDomain | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().TrimStart('@').ToLowerInvariant() } | Where-Object { $_ })
     foreach ($o in $own) { if ($o -notmatch $DomainPattern) { throw "Not a valid domain in -OwnDomain: $o" } }
     $known = @()
@@ -193,6 +208,22 @@ function Invoke-Report {
         foreach ($k in $known) { if ($k -notmatch $DomainPattern) { throw "Not a valid domain in ${KnownPartners}: $k" } }
     }
 
+    @{ Own = $own; Known = $known }
+}
+
+function Get-ReviewPath {
+    $folder = if ($OutputFolder) { $OutputFolder } else { 'external-chat-results' }
+    $folder = (New-Item -ItemType Directory -Path $folder -Force).FullName
+    $file = Join-Path $folder 'review.csv'
+    Assert-CanWrite $file
+    $file
+}
+
+function Invoke-Report {
+    $path = Resolve-Input $Report
+    $trusted = Get-TrustedDomain
+    $own = $trusted.Own
+    $file = Get-ReviewPath
     $rows = @(Import-DomainReport $path)
     $headers = @($rows[0].PSObject.Properties.Name)
     $dCol = Find-Column $headers $DomainColumn @('DomainName', 'Domain', 'ExternalDomain') '-DomainColumn'
@@ -217,8 +248,14 @@ function Invoke-Report {
     }
     if (-not $byDomain.Count) { throw 'No outside domains found in the report.' }
 
-    $results = foreach ($item in $byDomain.Values) {
-        $rating, $reason = Get-Rating $item $own $known
+    if ($skipped.Count) { Write-Warning "$($skipped.Count) row(s) skipped because the domain wasn't valid: $(($skipped | Select-Object -First 5) -join ', ')" }
+    if (-not $own.Count) { Write-Warning 'No -OwnDomain given, so lookalikes of your company name were not checked.' }
+    Write-Result $byDomain.Values $own $trusted.Known $file
+}
+
+function Write-Result($Items, [string[]]$Own, [string[]]$Known, [string]$File) {
+    $results = foreach ($item in $Items) {
+        $rating, $reason = Get-Rating $item $Own $Known
         [pscustomobject]@{
             Decision         = if ($rating -eq 'Likely partner') { 'Allow' } else { '' }
             Domain           = $item.Domain
@@ -232,11 +269,7 @@ function Invoke-Report {
     $order = @{ 'Suspicious' = 0; 'Ask someone' = 1; 'Likely partner' = 2 }
     $results = @($results | Sort-Object @{ e = { $order[$_.Rating] } }, @{ e = { [int]$_.PeopleInMyOrg }; Descending = $true }, Domain)
 
-    $folder = if ($OutputFolder) { $OutputFolder } else { 'external-chat-results' }
-    $folder = (New-Item -ItemType Directory -Path $folder -Force).FullName
-    $file = Join-Path $folder 'review.csv'
-    Assert-CanWrite $file
-    Save-Text $file ((@($results | ConvertTo-Csv -NoTypeInformation) -join "`r`n") + "`r`n")
+    Save-Text $File ((@($results | ConvertTo-Csv -NoTypeInformation) -join "`r`n") + "`r`n")
 
     Write-Host ''
     Write-Host "Outside domains found: $($results.Count)"
@@ -251,11 +284,9 @@ function Invoke-Report {
         foreach ($r in ($list | Select-Object -First 15)) { Write-Host "  $($r.Domain) - $($r.Reason)" }
         if ($list.Count -gt 15) { Write-Host "  ...and $($list.Count - 15) more in review.csv" }
     }
-    if ($skipped.Count) { Write-Warning "$($skipped.Count) row(s) skipped because the domain wasn't valid: $(($skipped | Select-Object -First 5) -join ', ')" }
-    if (-not $own.Count) { Write-Warning 'No -OwnDomain given, so lookalikes of your company name were not checked.' }
     Write-Host ''
     Write-Host 'These ratings are hints from names and usage. They do not prove a domain is safe or unsafe.'
-    Write-Host 'The report covers chat only. Add partners you only call or meet with to review.csv yourself.'
+    Write-Host 'This covers chat only. Add partners you only call or meet with to review.csv yourself.'
     Write-Host ''
     Write-Host "Next: open $file"
     Write-Host 'Put Allow or Block in every Decision box, save it as CSV, then run:'
@@ -270,7 +301,7 @@ $ChangeTemplate = @'
     Preview (changes nothing):  .\apply-allowlist.ps1
     Make the change:            .\apply-allowlist.ps1 -Apply
 
-    Run Connect-MicrosoftTeams first, with an account that can manage Teams.
+    You need an account that can manage Teams.
 #>
 param([switch]$Apply)
 $ErrorActionPreference = 'Stop'
@@ -282,7 +313,8 @@ $block = @(
 __BLOCK__
 )
 
-$current = Get-CsTenantFederationConfiguration
+try { $current = Get-CsTenantFederationConfiguration -ErrorAction Stop }
+catch { Connect-MicrosoftTeams -ErrorAction Stop | Out-Null; $current = Get-CsTenantFederationConfiguration -ErrorAction Stop }
 $existing = @()
 $listProperty = if ($current.AllowedDomains) { $current.AllowedDomains.PSObject.Properties['AllowedDomain'] }
 if ($listProperty) { $existing = @($listProperty.Value | ForEach-Object { $_.Domain } | Where-Object { $_ }) }
@@ -313,7 +345,7 @@ Write-Host "Current settings saved to $backup"
 
 $list = New-Object 'Collections.Generic.List[String]'
 $final | ForEach-Object { $list.Add($_) }
-Set-CsTenantFederationConfiguration -AllowedDomainsAsAList $list
+Set-CsTenantFederationConfiguration -AllowedDomainsAsAList $list -ErrorAction Stop
 Write-Host 'Done. Only the domains above can now use external access.'
 
 if ($existing.Count) {
@@ -380,7 +412,7 @@ function Invoke-Review {
             $who = if ($null -eq $c.People) { 'number of people unknown' } elseif ($c.People -eq 1) { '1 person' } else { "$($c.People) people" }
             Write-Host "  $($c.Domain) - $who"
         }
-    } else { Write-Host 'Nobody in the report is using a blocked domain.' }
+    } else { Write-Host 'Nobody in this list is using a blocked domain.' }
     Write-Host ''
     Write-Host 'Any domain that is not in review.csv will also be cut off, unless it is already on your allowlist.'
     Write-Host "Change script written to $file"
@@ -389,9 +421,14 @@ function Invoke-Review {
 
 function Invoke-Settings {
     if (-not (Get-Command Get-CsTenantFederationConfiguration -ErrorAction SilentlyContinue)) {
-        throw 'The MicrosoftTeams module is not loaded. Run: Install-Module MicrosoftTeams, then Connect-MicrosoftTeams.'
+        Install-IfMissing 'MicrosoftTeams'
     }
-    $c = Get-CsTenantFederationConfiguration
+    try { $c = Get-CsTenantFederationConfiguration -ErrorAction Stop }
+    catch {
+        Write-Host 'Sign in to read the Teams settings...'
+        Connect-MicrosoftTeams -ErrorAction Stop | Out-Null
+        $c = Get-CsTenantFederationConfiguration -ErrorAction Stop
+    }
     $domains = @()
     $property = if ($c.AllowedDomains) { $c.AllowedDomains.PSObject.Properties['AllowedDomain'] }
     if ($property) { $domains = @($property.Value | ForEach-Object { $_.Domain } | Where-Object { $_ }) }
@@ -401,7 +438,8 @@ function Invoke-Settings {
     if (-not $c.AllowFederatedUsers) { Write-Host 'Outside companies: CLOSED. Nobody outside can chat with your people.' -ForegroundColor Green }
     elseif ($domains.Count) { Write-Host "Outside companies: APPROVED ONLY. $($domains.Count) domain(s) on the allowlist." -ForegroundColor Green }
     elseif ("$($c.AllowedDomains)" -match 'AllowAllKnownDomains') {
-        Write-Host "Outside companies: OPEN. Any outside organization can contact your people, except $($blocked.Count) blocked." -ForegroundColor Red
+        $except = if ($blocked.Count) { ", except $($blocked.Count) blocked" } else { '' }
+        Write-Host "Outside companies: OPEN. Any outside organization can contact your people$except." -ForegroundColor Red
     } else { Write-Host "Outside companies: could not tell. AllowedDomains is '$($c.AllowedDomains)'." -ForegroundColor Yellow }
 
     if (-not $c.AllowTeamsConsumer) { Write-Host 'Personal Teams accounts: OFF.' -ForegroundColor Green }
@@ -418,7 +456,142 @@ function Invoke-Settings {
     Write-Host 'Nothing was changed.'
 }
 
+function Install-IfMissing([string]$Module) {
+    if (Get-Module -ListAvailable -Name $Module) { return }
+    if (-not $PSCmdlet.ShouldContinue("Install Microsoft's $Module module for your user account?", 'A module is missing')) {
+        throw "$Module is needed. Install it with: Install-Module $Module -Scope CurrentUser"
+    }
+    Install-Module $Module -Scope CurrentUser -Force -AllowClobber
+}
+
+function Get-Field($Object, [string]$Name) {
+    if ($null -eq $Object) { return $null }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($property) { return $property.Value }
+}
+
+function Get-MailDomain([string]$Address) {
+    if ($Address -match '#EXT#' -or $Address -notmatch '@([^@\s]+)$') { return '' }
+    $Matches[1].ToLowerInvariant()
+}
+
+function Search-TeamsAudit([datetime]$Start, [datetime]$End) {
+    # One search returns at most 50,000 records, so busy periods are split in half.
+    $limit = 50000
+    $queue = New-Object 'Collections.Generic.Stack[object]'
+    $queue.Push(@($Start, $End))
+    while ($queue.Count) {
+        $from, $to = $queue.Pop()
+        Write-Progress -Activity 'Searching the audit log' -Status "$($from.ToString('yyyy-MM-dd HH:mm')) to $($to.ToString('yyyy-MM-dd HH:mm')) UTC"
+        $session = [guid]::NewGuid().ToString()
+        $got = 0
+        while ($got -lt $limit) {
+            $batch = @()
+            for ($try = 1; $try -le 3; $try++) {
+                try {
+                    $batch = @(Search-UnifiedAuditLog -StartDate $from -EndDate $to -RecordType MicrosoftTeams -Operations MessageSent, ChatCreated, MemberAdded -SessionId $session -SessionCommand ReturnLargeSet -ResultSize 5000 -ErrorAction Stop | Where-Object { $_ })
+                    break
+                } catch {
+                    if ($try -eq 3) { throw "The audit log search failed: $($_.Exception.Message)" }
+                    Start-Sleep -Seconds (5 * $try)
+                }
+            }
+            if (-not $batch.Count) { break }
+            if ($got -eq 0 -and [int](Get-Field $batch[0] 'ResultCount') -ge $limit) {
+                if (($to - $from).TotalMinutes -gt 10) {
+                    $middle = $from.AddTicks([long](($to - $from).Ticks / 2))
+                    $queue.Push(@($middle, $to)); $queue.Push(@($from, $middle))
+                    break
+                }
+                Write-Warning "Too many events around $from UTC to read them all. Some chats may be missing."
+            }
+            $got += $batch.Count
+            $batch
+        }
+    }
+    Write-Progress -Activity 'Searching the audit log' -Completed
+}
+
+function Get-ExternalDomain($Audit, [string[]]$Own) {
+    # Outside domains in one chat event. Guests and channels follow different settings, so they are skipped.
+    if ((Get-Field $Audit 'ChannelGuid') -or (Get-Field $Audit 'TeamGuid')) { return }
+    $info = Get-Field $Audit 'ParticipantInfo'
+    if ("$(Get-Field $info 'HasForeignTenantUsers')" -ne 'True') { return }
+    $names = @()
+    foreach ($field in 'ParticipatingDomains', 'ParticipatingSIPDomains') {
+        foreach ($value in @(Get-Field $info $field)) {
+            if ($value -is [string]) { $names += $value }
+            elseif ($value) { $names += "$(Get-Field $value 'DomainName')" }
+        }
+    }
+    $names += Get-MailDomain "$(Get-Field $Audit 'UserId')"
+    $names | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ -match $DomainPattern -and -not (Test-IsOwn $_ $Own) } | Sort-Object -Unique
+}
+
+function Invoke-Scan {
+    $trusted = Get-TrustedDomain
+    $file = Get-ReviewPath
+
+    # Exchange Online goes first. Its sign-in can fail if the Teams module is already loaded.
+    if (-not (Get-Command Search-UnifiedAuditLog -ErrorAction SilentlyContinue)) {
+        Install-IfMissing 'ExchangeOnlineManagement'
+        Write-Host 'Sign in to read the audit log (1 of 2)...'
+        try { Connect-ExchangeOnline -ShowBanner:$false -ErrorAction Stop }
+        catch { throw "Sign-in failed: $($_.Exception.Message) If you used Teams commands in this window, open a new PowerShell window and try again." }
+        if (-not (Get-Command Search-UnifiedAuditLog -ErrorAction SilentlyContinue)) {
+            throw 'This account cannot search the audit log. It needs the View-Only Audit Logs role.'
+        }
+    }
+    $accepted = @(Get-AcceptedDomain -ErrorAction Stop | ForEach-Object { "$($_.DomainName)".ToLowerInvariant() } | Where-Object { $_ -match $DomainPattern })
+    if (-not $accepted.Count -and -not $trusted.Own.Count) { throw 'Could not read your own domains. Add them with -OwnDomain.' }
+    $own = @(@($trusted.Own) + $accepted | Where-Object { $_ } | Sort-Object -Unique)
+    Write-Host "Your domains: $($own -join ', ')"
+
+    try { Invoke-Settings } catch { Write-Warning "Could not read the external access settings: $($_.Exception.Message)" }
+
+    if ("$(Get-Field (Get-AdminAuditLogConfig -ErrorAction Stop) 'UnifiedAuditLogIngestionEnabled')" -eq 'False') {
+        Write-Warning 'Audit logging is turned off in this tenant, so there is no chat history to search.'
+        Write-Host 'An admin can turn it on with: Set-AdminAuditLogConfig -UnifiedAuditLogIngestionEnabled $true'
+        Write-Host 'It only records chats from then on. Nothing was changed.'
+        return
+    }
+
+    Write-Host ''
+    Write-Host "Looking for outside companies in the last $Days days. Large tenants can take a while..."
+    $end = (Get-Date).ToUniversalTime()
+    $found = @{}; $seen = New-Object 'Collections.Generic.HashSet[string]'; $events = 0
+    Search-TeamsAudit $end.AddDays(-$Days) $end | ForEach-Object {
+        $audit = $null
+        try { $audit = $_.AuditData | ConvertFrom-Json } catch { Write-Verbose 'Skipped an unreadable audit record.' }
+        $id = "$(Get-Field $audit 'Id')"
+        if ($audit -and (-not $id -or $seen.Add($id))) {
+            $events++
+            $user = "$(Get-Field $audit 'UserId')".ToLowerInvariant()
+            $from = Get-MailDomain $user
+            $isOwn = $from -and (Test-IsOwn $from $own)
+            $isMessage = (Get-Field $audit 'Operation') -eq 'MessageSent'
+            foreach ($domain in @(Get-ExternalDomain $audit $own)) {
+                if (-not $found.ContainsKey($domain)) { $found[$domain] = @{ People = @{}; Sent = 0; Received = 0 } }
+                if ($isOwn) { $found[$domain].People[$user] = 1; if ($isMessage) { $found[$domain].Sent++ } }
+                elseif ($isMessage -and $from -eq $domain) { $found[$domain].Received++ }
+            }
+        }
+    }
+    Write-Host "Chat events checked: $events"
+    if (-not $found.Count) {
+        Write-Host ''
+        if ($events) { Write-Host "No outside companies found. Nobody chatted with one in the last $Days days." }
+        else { Write-Host "No Teams chat events were found in the last $Days days. New chats can take hours to show up in the audit log." }
+        return
+    }
+    $items = foreach ($domain in $found.Keys) {
+        [pscustomobject]@{ Domain = $domain; People = $found[$domain].People.Count; Sent = $found[$domain].Sent; Received = $found[$domain].Received }
+    }
+    Write-Result $items $own $trusted.Known $file
+}
+
 switch ($PSCmdlet.ParameterSetName) {
+    'Scan' { Invoke-Scan }
     'Report' { Invoke-Report }
     'Review' { Invoke-Review }
     'Settings' { Invoke-Settings }
